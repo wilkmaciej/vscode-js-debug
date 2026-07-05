@@ -15,7 +15,9 @@ import { findOpenPort } from '../../common/findOpenPort';
 import { existsInjected, IFsUtils, LocalFsUtils } from '../../common/fsUtils';
 import { nodeInternalsToken } from '../../common/node15Internal';
 import { forceForwardSlashes, isSubpathOrEqualTo } from '../../common/pathUtils';
+import { spawnAsync } from '../../common/processUtils';
 import { some } from '../../common/promiseUtil';
+import { Semver } from '../../common/semver';
 import { getNormalizedBinaryName, nearestDirectoryWhere } from '../../common/urlUtils';
 import {
   AnyNodeConfiguration,
@@ -35,6 +37,12 @@ import { BaseConfigurationResolver } from './baseConfigurationResolver';
 type ResolvingNodeConfiguration =
   | ResolvingNodeAttachConfiguration
   | ResolvingNodeLaunchConfiguration;
+
+/**
+ * The first Deno version whose inspector works with the standard
+ * NODE_OPTIONS bootloader attachment (see denoSupportsBootloader).
+ */
+const denoBootloaderMinVersion = new Semver(2, 9, 2);
 
 /**
  * Configuration provider for node debugging. In order to allow for a
@@ -131,19 +139,25 @@ export class NodeConfigurationResolver extends BaseConfigurationResolver<AnyNode
       // custom node install
       this.applyDefaultRuntimeExecutable(config);
 
-      // Deno does not support NODE_OPTIONS, so if we see it, try to set the
-      // necessary options automatically.
+      // Deno needs its `run` subcommand and permissions to be set up. Recent
+      // versions (>= 2.9.2) are then debugged through the standard
+      // NODE_OPTIONS bootloader attachment, like Node.js. Older versions
+      // don't support NODE_OPTIONS, so attach to them via a simple inspector
+      // port instead.
       if (
         config.runtimeExecutable
         && getNormalizedBinaryName(config.runtimeExecutable) === 'deno'
       ) {
         // If the user manually set up attachSimplePort, do nothing.
         if (!config.attachSimplePort) {
-          const port = await findOpenPort();
-          config.attachSimplePort = port;
-          config.continueOnAttach ??= true;
+          const runtimeArgs: string[] = [];
+          if (!(await this.denoSupportsBootloader(config.runtimeExecutable))) {
+            const port = await findOpenPort();
+            config.attachSimplePort = port;
+            config.continueOnAttach ??= true;
+            runtimeArgs.push(`--inspect-brk=127.0.0.1:${port}`);
+          }
 
-          const runtimeArgs = [`--inspect-brk=127.0.0.1:${port}`];
           if (!config.runtimeArgs) {
             runtimeArgs.push('--allow-all');
             config.runtimeArgs = ['run', ...runtimeArgs];
@@ -199,6 +213,37 @@ export class NodeConfigurationResolver extends BaseConfigurationResolver<AnyNode
 
   protected getType() {
     return DebugType.Node as const;
+  }
+
+  /**
+   * Gets whether the Deno binary is recent enough to be debugged through the
+   * standard NODE_OPTIONS bootloader path, like Node.js. This requires
+   * denoland/deno#35791, #35792, #35795 and #35796, which shipped in 2.9.2
+   * (preloads under --watch, console bridging and waitForDebugger semantics
+   * for inspectors activated via node:inspector open()).
+   *
+   * Falls back to the legacy simple-port attachment whenever the version
+   * cannot be determined.
+   */
+  private async denoSupportsBootloader(runtimeExecutable: string): Promise<boolean> {
+    if (runtimeExecutable.includes('${')) {
+      // variables are not substituted at this stage, so the binary can't be
+      // spawned to probe its version
+      return false;
+    }
+
+    try {
+      const { stdout } = await spawnAsync(runtimeExecutable, ['--version']);
+      const match = /deno ([0-9]+)\.([0-9]+)\.([0-9]+)/.exec(stdout);
+      if (!match) {
+        return false;
+      }
+
+      const [, major, minor, patch] = match.map(Number);
+      return new Semver(major, minor, patch).gte(denoBootloaderMinVersion);
+    } catch {
+      return false;
+    }
   }
 
   /**

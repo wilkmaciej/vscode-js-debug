@@ -434,6 +434,29 @@ describe('NodeDebugConfigurationProvider', () => {
   });
 
   describe('deno', () => {
+    let denoSupportsBootloader: SinonStub;
+
+    beforeEach(() => {
+      // avoid probing the real `deno --version` so tests don't depend on
+      // what's installed on the machine
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      denoSupportsBootloader = stub(provider as any, 'denoSupportsBootloader').resolves(false);
+    });
+
+    it('uses the bootloader on recent deno versions', async () => {
+      denoSupportsBootloader.resolves(true);
+      const result = (await provider.resolveDebugConfiguration(folder, {
+        type: DebugType.Node,
+        name: '',
+        request: 'launch',
+        program: 'hello.js',
+        runtimeExecutable: 'deno',
+      })) as INodeLaunchConfiguration;
+
+      expect(result.attachSimplePort).to.be.null;
+      expect(result.runtimeArgs).to.deep.equal(['run', '--allow-all']);
+    });
+
     it('fills in default deno options', async () => {
       const result = (await provider.resolveDebugConfiguration(folder, {
         type: DebugType.Node,
